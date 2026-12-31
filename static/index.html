@@ -188,7 +188,11 @@
     roomNameEl.textContent = `#${roomId}`;
     document.title = `#${roomId} — AnonChat`;
 
-    const savedAlias = sessionStorage.getItem("anonchat_alias") || "";
+    const aliasKey = `anonchat_alias_${roomId}`;
+    const savedAlias =
+      sessionStorage.getItem(aliasKey) ||
+      sessionStorage.getItem("anonchat_alias") ||
+      "";
     const query = savedAlias ? `?alias=${encodeURIComponent(savedAlias)}` : "";
 
     let myAlias = "";
@@ -289,6 +293,8 @@
 
       if (data.type === "welcome") {
         myAlias = data.alias;
+        sessionStorage.setItem(aliasKey, myAlias);
+        sessionStorage.removeItem("anonchat_alias");
         myAliasEl.textContent = `You: ${myAlias}`;
         if (data.history && data.history.length > 0) {
           data.history.forEach(renderChatMessage);
