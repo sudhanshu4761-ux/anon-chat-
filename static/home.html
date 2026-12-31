@@ -1,0 +1,87 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>AnonChat - Create or Join a Room</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background-color: #0b141a;
+      color: #e9edef;
+      min-height: 100dvh;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 20px;
+    }
+    .card {
+      background-color: #202c33;
+      padding: 28px;
+      border-radius: 14px;
+      width: 100%;
+      max-width: 400px;
+      border: 1px solid #2a3942;
+    }
+    h1 { font-size: 1.4rem; margin-bottom: 6px; color: #00a884; }
+    p { font-size: 0.9rem; color: #8696a0; margin-bottom: 22px; }
+    label { display: block; font-size: 0.8rem; color: #aebac1; margin-bottom: 6px; }
+    input {
+      width: 100%;
+      background-color: #2a3942;
+      color: #e9edef;
+      border: 1px solid transparent;
+      border-radius: 10px;
+      padding: 12px 14px;
+      font-size: 0.95rem;
+      margin-bottom: 16px;
+      outline: none;
+    }
+    input:focus { border-color: #00a884; }
+    button {
+      width: 100%;
+      background-color: #00a884;
+      color: #111b21;
+      font-weight: 700;
+      font-size: 0.95rem;
+      border: none;
+      border-radius: 10px;
+      padding: 12px;
+      cursor: pointer;
+    }
+    button:hover { background-color: #02bd95; }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <h1>AnonChat</h1>
+    <p>Disposable group chat. No login, no DMs, just share a link.</p>
+    <form id="join-form">
+      <label for="room">Room name (creates one if it doesn't exist)</label>
+      <input id="room" type="text" placeholder="e.g. college-trip" required />
+
+      <label for="alias">Disposable nickname (optional)</label>
+      <input id="alias" type="text" placeholder="Leave blank for random alias" maxlength="20" />
+
+      <button type="submit">Join Room</button>
+    </form>
+  </div>
+
+  <script>
+    document.getElementById("join-form").addEventListener("submit", (e) => {
+      e.preventDefault();
+      const rawRoom = document.getElementById("room").value.trim().toLowerCase();
+      const room = rawRoom.replace(/[^a-z0-9_-]/g, "-");
+      const alias = document.getElementById("alias").value.trim();
+
+      if (alias) {
+        sessionStorage.setItem("anonchat_alias", alias);
+      } else {
+        sessionStorage.removeItem("anonchat_alias");
+      }
+      window.location.href = `/room/${room}`;
+    });
+  </script>
+</body>
+</html>
