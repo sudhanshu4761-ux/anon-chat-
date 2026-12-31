@@ -8,12 +8,12 @@ from fastapi import FastAPI, WebSocket, WebSocketDisconnect, Query
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
-ROOM_TTL_SECONDS = 24 * 60 * 60  # 24 hours
+MESSAGE_TTL_SECONDS = 24 * 60 * 60  # each message stays for 24 hours
 MAX_USERS_PER_ROOM = 500
 MAX_MESSAGE_LENGTH = 500
-MAX_HISTORY_PER_ROOM = 200       # keep last 200 messages per room in RAM
-RATE_LIMIT_COUNT = 5             # max messages...
-RATE_LIMIT_WINDOW = 3.0          # ...per 3 seconds
+MAX_HISTORY_PER_ROOM = 2000         # keep up to 2000 messages per room in RAM
+RATE_LIMIT_COUNT = 5                # max messages...
+RATE_LIMIT_WINDOW = 3.0             # ...per 3 seconds
 
 ADJECTIVES = ["Quiet", "Cosmic", "Neon", "Swift", "Mint", "Cobalt", "Velvet", "Solar"]
 NOUNS = ["Panda", "Fox", "Comet", "Owl", "Tiger", "Spark", "Raven", "Otter"]
@@ -33,20 +33,25 @@ def sanitize_alias(name: str | None) -> str:
 
 
 class RoomManager:
-    """Manages isolated rooms with 24-hour auto-expiry, in-memory history, and rate limiting."""
+    """Rooms stay open indefinitely; individual messages expire 24 hours after being sent."""
     def __init__(self):
-        # { room_id: { "created_at": float, "users": { ws: alias }, "history": deque(...) } }
+        # { room_id: { "users": { ws: alias }, "history": deque([msg, ...]) } }
         self.rooms: dict[str, dict] = {}
         self.rate_tracker: dict[WebSocket, deque[float]] = {}
 
     def _ensure_room(self, room_id: str) -> dict:
         if room_id not in self.rooms:
             self.rooms[room_id] = {
-                "created_at": time.time(),
                 "users": {},
                 "history": deque(maxlen=MAX_HISTORY_PER_ROOM)
             }
         return self.rooms[room_id]
+
+    def _prune_expired_messages(self, room: dict):
+        now = time.time()
+        history = room["history"]
+        while history and (now - history[0]["timestamp"]) >= MESSAGE_TTL_SECONDS:
+            history.popleft()
 
     async def connect(self, room_id: str, websocket: WebSocket, custom_alias: str | None) -> str | None:
         await websocket.accept()
@@ -75,9 +80,7 @@ class RoomManager:
         room = self.rooms.get(room_id)
         if not room:
             return None
-        alias = room["users"].pop(websocket, None)
-        # Keep the room alive in memory until its 24h TTL expires so history survives refreshes
-        return alias
+        return room["users"].pop(websocket, None)
 
     def is_rate_limited(self, websocket: WebSocket) -> bool:
         now = time.time()
@@ -95,16 +98,15 @@ class RoomManager:
 
     def get_history(self, room_id: str) -> list[dict]:
         room = self.rooms.get(room_id)
-        return list(room["history"]) if room else []
+        if not room:
+            return []
+        self._prune_expired_messages(room)
+        return list(room["history"])
 
     def add_history(self, room_id: str, message: dict):
         room = self.rooms.get(room_id)
         if room:
             room["history"].append(message)
-
-    def get_expires_at(self, room_id: str) -> float:
-        room = self.rooms.get(room_id)
-        return (room["created_at"] + ROOM_TTL_SECONDS) if room else (time.time() + ROOM_TTL_SECONDS)
 
     async def broadcast(self, room_id: str, message: dict):
         room = self.rooms.get(room_id)
@@ -116,25 +118,12 @@ class RoomManager:
             except Exception:
                 self.disconnect(room_id, connection)
 
-    async def cleanup_expired_rooms(self):
-        """Background loop that clears any room older than 24 hours."""
+    async def cleanup_expired_messages(self):
+        """Background loop that removes only messages older than 24 hours; rooms remain open."""
         while True:
             await asyncio.sleep(60)
-            now = time.time()
-            for room_id in list(self.rooms.keys()):
-                room = self.rooms.get(room_id)
-                if room and (now - room["created_at"]) >= ROOM_TTL_SECONDS:
-                    for ws in list(room["users"].keys()):
-                        try:
-                            await ws.send_json({
-                                "type": "system",
-                                "text": "This room has expired after 24 hours and been cleared."
-                            })
-                            await ws.close(code=1000)
-                        except Exception:
-                            pass
-                        self.rate_tracker.pop(ws, None)
-                    self.rooms.pop(room_id, None)
+            for room in list(self.rooms.values()):
+                self._prune_expired_messages(room)
 
 
 manager = RoomManager()
@@ -142,7 +131,7 @@ manager = RoomManager()
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    cleanup_task = asyncio.create_task(manager.cleanup_expired_rooms())
+    cleanup_task = asyncio.create_task(manager.cleanup_expired_messages())
     yield
     cleanup_task.cancel()
 
@@ -172,13 +161,11 @@ async def websocket_endpoint(
     if not user_alias:
         return
 
-    # Send welcome + existing chat history so refreshes don't wipe the screen
     await websocket.send_json({
         "type": "welcome",
         "alias": user_alias,
         "room": safe_room,
         "users": manager.get_users(safe_room),
-        "expires_at": manager.get_expires_at(safe_room),
         "history": manager.get_history(safe_room)
     })
 
@@ -212,7 +199,8 @@ async def websocket_endpoint(
             msg = {
                 "type": "chat",
                 "alias": user_alias,
-                "text": text
+                "text": text,
+                "timestamp": time.time()
             }
             manager.add_history(safe_room, msg)
             await manager.broadcast(safe_room, msg)
