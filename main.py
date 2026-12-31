@@ -11,8 +11,9 @@ from fastapi.staticfiles import StaticFiles
 ROOM_TTL_SECONDS = 24 * 60 * 60  # 24 hours
 MAX_USERS_PER_ROOM = 500
 MAX_MESSAGE_LENGTH = 500
-RATE_LIMIT_COUNT = 5     # max messages...
-RATE_LIMIT_WINDOW = 3.0  # ...per 3 seconds
+MAX_HISTORY_PER_ROOM = 200       # keep last 200 messages per room in RAM
+RATE_LIMIT_COUNT = 5             # max messages...
+RATE_LIMIT_WINDOW = 3.0          # ...per 3 seconds
 
 ADJECTIVES = ["Quiet", "Cosmic", "Neon", "Swift", "Mint", "Cobalt", "Velvet", "Solar"]
 NOUNS = ["Panda", "Fox", "Comet", "Owl", "Tiger", "Spark", "Raven", "Otter"]
@@ -32,18 +33,18 @@ def sanitize_alias(name: str | None) -> str:
 
 
 class RoomManager:
-    """Manages isolated rooms with 24-hour auto-expiry and basic rate limiting."""
+    """Manages isolated rooms with 24-hour auto-expiry, in-memory history, and rate limiting."""
     def __init__(self):
-        # { room_id: { "created_at": float, "users": { ws: alias } } }
+        # { room_id: { "created_at": float, "users": { ws: alias }, "history": deque(...) } }
         self.rooms: dict[str, dict] = {}
-        # { ws: deque([timestamp1, timestamp2, ...]) }
         self.rate_tracker: dict[WebSocket, deque[float]] = {}
 
     def _ensure_room(self, room_id: str) -> dict:
         if room_id not in self.rooms:
             self.rooms[room_id] = {
                 "created_at": time.time(),
-                "users": {}
+                "users": {},
+                "history": deque(maxlen=MAX_HISTORY_PER_ROOM)
             }
         return self.rooms[room_id]
 
@@ -75,14 +76,12 @@ class RoomManager:
         if not room:
             return None
         alias = room["users"].pop(websocket, None)
-        if not room["users"]:
-            del self.rooms[room_id]
+        # Keep the room alive in memory until its 24h TTL expires so history survives refreshes
         return alias
 
     def is_rate_limited(self, websocket: WebSocket) -> bool:
         now = time.time()
         timestamps = self.rate_tracker.setdefault(websocket, deque())
-        # Drop timestamps outside the rolling window
         while timestamps and now - timestamps[0] > RATE_LIMIT_WINDOW:
             timestamps.popleft()
         if len(timestamps) >= RATE_LIMIT_COUNT:
@@ -93,6 +92,15 @@ class RoomManager:
     def get_users(self, room_id: str) -> list[str]:
         room = self.rooms.get(room_id)
         return list(room["users"].values()) if room else []
+
+    def get_history(self, room_id: str) -> list[dict]:
+        room = self.rooms.get(room_id)
+        return list(room["history"]) if room else []
+
+    def add_history(self, room_id: str, message: dict):
+        room = self.rooms.get(room_id)
+        if room:
+            room["history"].append(message)
 
     def get_expires_at(self, room_id: str) -> float:
         room = self.rooms.get(room_id)
@@ -111,7 +119,7 @@ class RoomManager:
     async def cleanup_expired_rooms(self):
         """Background loop that clears any room older than 24 hours."""
         while True:
-            await asyncio.sleep(60)  # Check every minute
+            await asyncio.sleep(60)
             now = time.time()
             for room_id in list(self.rooms.keys()):
                 room = self.rooms.get(room_id)
@@ -134,7 +142,6 @@ manager = RoomManager()
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    # Start the background 24-hour cleanup task when the server boots
     cleanup_task = asyncio.create_task(manager.cleanup_expired_rooms())
     yield
     cleanup_task.cancel()
@@ -165,12 +172,14 @@ async def websocket_endpoint(
     if not user_alias:
         return
 
+    # Send welcome + existing chat history so refreshes don't wipe the screen
     await websocket.send_json({
         "type": "welcome",
         "alias": user_alias,
         "room": safe_room,
         "users": manager.get_users(safe_room),
-        "expires_at": manager.get_expires_at(safe_room)
+        "expires_at": manager.get_expires_at(safe_room),
+        "history": manager.get_history(safe_room)
     })
 
     await manager.broadcast(safe_room, {
@@ -200,11 +209,13 @@ async def websocket_endpoint(
                 })
                 continue
 
-            await manager.broadcast(safe_room, {
+            msg = {
                 "type": "chat",
                 "alias": user_alias,
                 "text": text
-            })
+            }
+            manager.add_history(safe_room, msg)
+            await manager.broadcast(safe_room, msg)
     except WebSocketDisconnect:
         left_alias = manager.disconnect(safe_room, websocket)
         if left_alias:

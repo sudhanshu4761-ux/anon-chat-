@@ -79,7 +79,9 @@
       color: #53bdeb;
       font-weight: 600;
       margin-bottom: 3px;
+      cursor: pointer;
     }
+    .msg .sender:hover { text-decoration: underline; }
     .msg.me .sender { display: none; }
     .mention {
       color: #53bdeb;
@@ -94,9 +96,36 @@
       border-radius: 8px;
       margin: 4px 0;
     }
-    form {
+    .composer-wrap {
+      position: relative;
       background-color: #202c33;
       padding: 10px 12px;
+    }
+    #mention-popup {
+      display: none;
+      position: absolute;
+      left: 12px;
+      right: 12px;
+      bottom: 100%;
+      background-color: #202c33;
+      border: 1px solid #2a3942;
+      border-radius: 10px;
+      margin-bottom: 6px;
+      max-height: 180px;
+      overflow-y: auto;
+      box-shadow: 0 4px 14px rgba(0,0,0,0.45);
+      z-index: 10;
+    }
+    .mention-option {
+      padding: 10px 14px;
+      font-size: 0.9rem;
+      color: #e9edef;
+      cursor: pointer;
+      border-bottom: 1px solid #2a3942;
+    }
+    .mention-option:last-child { border-bottom: none; }
+    .mention-option:hover { background-color: #2a3942; color: #53bdeb; }
+    form {
       display: flex;
       gap: 8px;
     }
@@ -136,10 +165,13 @@
 
   <div id="messages"></div>
 
-  <form id="chat-form">
-    <input id="message-input" type="text" placeholder="Type a message... (use @alias to tag)" autocomplete="off" />
-    <button type="submit">Send</button>
-  </form>
+  <div class="composer-wrap">
+    <div id="mention-popup"></div>
+    <form id="chat-form">
+      <input id="message-input" type="text" placeholder="Type a message... (@ to tag)" autocomplete="off" />
+      <button type="submit">Send</button>
+    </form>
+  </div>
 
   <script>
     const messagesEl = document.getElementById("messages");
@@ -147,10 +179,10 @@
     const roomNameEl = document.getElementById("room-name");
     const onlineCountEl = document.getElementById("online-count");
     const copyLinkBtn = document.getElementById("copy-link");
+    const mentionPopup = document.getElementById("mention-popup");
     const form = document.getElementById("chat-form");
     const input = document.getElementById("message-input");
 
-    // Grab the room name directly from the URL: /room/my-group -> "my-group"
     const pathParts = window.location.pathname.split("/").filter(Boolean);
     const roomId = pathParts[1] || "global";
     roomNameEl.textContent = `#${roomId}`;
@@ -160,11 +192,11 @@
     const query = savedAlias ? `?alias=${encodeURIComponent(savedAlias)}` : "";
 
     let myAlias = "";
+    let onlineUsers = [];
 
     const wsProtocol = location.protocol === "https:" ? "wss:" : "ws:";
     const ws = new WebSocket(`${wsProtocol}//${location.host}/ws/${encodeURIComponent(roomId)}${query}`);
 
-    // Safely render text while highlighting @mentions without allowing HTML injection
     function appendMessageWithMentions(container, text) {
       const parts = text.split(/(@[a-zA-Z0-9_-]+)/g);
       parts.forEach((part) => {
@@ -179,16 +211,89 @@
       });
     }
 
+    function insertMention(alias) {
+      const val = input.value;
+      const cursor = input.selectionStart;
+      const before = val.slice(0, cursor);
+      const after = val.slice(cursor);
+      const updatedBefore = before.replace(/@[a-zA-Z0-9_-]*$/, `@${alias} `);
+      input.value = (updatedBefore !== before ? updatedBefore : `${before}@${alias} `) + after;
+      mentionPopup.style.display = "none";
+      input.focus();
+    }
+
+    function renderChatMessage(data) {
+      const isMe = data.alias === myAlias;
+      const isMentioned = !isMe && myAlias && data.text.includes(`@${myAlias}`);
+
+      const div = document.createElement("div");
+      div.className = `msg ${isMe ? "me" : "other"} ${isMentioned ? "mentioned" : ""}`;
+
+      const sender = document.createElement("div");
+      sender.className = "sender";
+      sender.textContent = data.alias;
+      sender.title = `Click to tag @${data.alias}`;
+      sender.addEventListener("click", () => {
+        const prefix = input.value && !input.value.endsWith(" ") ? " " : "";
+        input.value = `${input.value}${prefix}@${data.alias} `;
+        input.focus();
+      });
+
+      const text = document.createElement("div");
+      appendMessageWithMentions(text, data.text);
+
+      div.appendChild(sender);
+      div.appendChild(text);
+      messagesEl.appendChild(div);
+    }
+
+    // Show clickable @mention list when typing "@"
+    input.addEventListener("input", () => {
+      const cursor = input.selectionStart;
+      const beforeCursor = input.value.slice(0, cursor);
+      const match = beforeCursor.match(/@([a-zA-Z0-9_-]*)$/);
+
+      if (!match) {
+        mentionPopup.style.display = "none";
+        return;
+      }
+
+      const search = match[1].toLowerCase();
+      const matches = onlineUsers.filter(
+        (u) => u !== myAlias && u.toLowerCase().includes(search)
+      );
+
+      if (matches.length === 0) {
+        mentionPopup.style.display = "none";
+        return;
+      }
+
+      mentionPopup.innerHTML = "";
+      matches.forEach((alias) => {
+        const item = document.createElement("div");
+        item.className = "mention-option";
+        item.textContent = `@${alias}`;
+        item.addEventListener("click", () => insertMention(alias));
+        mentionPopup.appendChild(item);
+      });
+      mentionPopup.style.display = "block";
+    });
+
     ws.onmessage = (event) => {
       const data = JSON.parse(event.data);
 
       if (data.users) {
+        onlineUsers = data.users;
         onlineCountEl.textContent = `${data.users.length} online`;
       }
 
       if (data.type === "welcome") {
         myAlias = data.alias;
         myAliasEl.textContent = `You: ${myAlias}`;
+        if (data.history && data.history.length > 0) {
+          data.history.forEach(renderChatMessage);
+        }
+        messagesEl.scrollTop = messagesEl.scrollHeight;
         return;
       }
 
@@ -198,22 +303,7 @@
         div.textContent = data.text;
         messagesEl.appendChild(div);
       } else if (data.type === "chat") {
-        const isMe = data.alias === myAlias;
-        const isMentioned = !isMe && myAlias && data.text.includes(`@${myAlias}`);
-
-        const div = document.createElement("div");
-        div.className = `msg ${isMe ? "me" : "other"} ${isMentioned ? "mentioned" : ""}`;
-
-        const sender = document.createElement("div");
-        sender.className = "sender";
-        sender.textContent = data.alias;
-
-        const text = document.createElement("div");
-        appendMessageWithMentions(text, data.text);
-
-        div.appendChild(sender);
-        div.appendChild(text);
-        messagesEl.appendChild(div);
+        renderChatMessage(data);
       }
 
       messagesEl.scrollTop = messagesEl.scrollHeight;
@@ -232,6 +322,7 @@
 
     form.addEventListener("submit", (e) => {
       e.preventDefault();
+      mentionPopup.style.display = "none";
       const text = input.value.trim();
       if (text && ws.readyState === WebSocket.OPEN) {
         ws.send(text);
