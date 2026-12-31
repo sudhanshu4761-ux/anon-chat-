@@ -125,6 +125,47 @@
     }
     .mention-option:last-child { border-bottom: none; }
     .mention-option:hover { background-color: #2a3942; color: #53bdeb; }
+    #emoji-btn {
+      background-color: #2a3942;
+      color: #e9edef;
+      border: none;
+      border-radius: 50%;
+      width: 42px;
+      height: 42px;
+      font-size: 1.25rem;
+      cursor: pointer;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      flex-shrink: 0;
+    }
+    #emoji-btn:hover { background-color: #374852; }
+    #emoji-popup {
+      display: none;
+      position: absolute;
+      left: 12px;
+      bottom: 100%;
+      background-color: #202c33;
+      border: 1px solid #2a3942;
+      border-radius: 12px;
+      padding: 8px;
+      margin-bottom: 6px;
+      width: 264px;
+      grid-template-columns: repeat(6, 1fr);
+      gap: 4px;
+      box-shadow: 0 4px 14px rgba(0,0,0,0.45);
+      z-index: 10;
+    }
+    .emoji-option {
+      background: transparent;
+      border: none;
+      font-size: 1.35rem;
+      padding: 6px;
+      border-radius: 8px;
+      cursor: pointer;
+      text-align: center;
+    }
+    .emoji-option:hover { background-color: #2a3942; }
     form {
       display: flex;
       gap: 8px;
@@ -167,7 +208,9 @@
 
   <div class="composer-wrap">
     <div id="mention-popup"></div>
+    <div id="emoji-popup"></div>
     <form id="chat-form">
+      <button id="emoji-btn" type="button" title="Add emoji">😀</button>
       <input id="message-input" type="text" placeholder="Type a message... (@ to tag)" autocomplete="off" />
       <button type="submit">Send</button>
     </form>
@@ -180,8 +223,18 @@
     const onlineCountEl = document.getElementById("online-count");
     const copyLinkBtn = document.getElementById("copy-link");
     const mentionPopup = document.getElementById("mention-popup");
+    const emojiBtn = document.getElementById("emoji-btn");
+    const emojiPopup = document.getElementById("emoji-popup");
     const form = document.getElementById("chat-form");
     const input = document.getElementById("message-input");
+
+    const EMOJIS = [
+      "😀", "😂", "🤣", "😍", "🥳", "😎",
+      "😭", "😡", "🤔", "😴", "🤯", "🥺",
+      "👍", "👎", "🙏", "👏", "🔥", "❤️",
+      "💯", "🎉", "✨", "💀", "👀", "🤝",
+      "☕", "🍕", "🚀", "✅", "❌", "⚡"
+    ];
 
     const pathParts = window.location.pathname.split("/").filter(Boolean);
     const roomId = pathParts[1] || "global";
@@ -190,7 +243,7 @@
 
     const aliasKey = `anonchat_alias_${roomId}`;
     const savedAlias =
-      sessionStorage.getItem(aliasKey) ||
+      localStorage.getItem(aliasKey) ||
       sessionStorage.getItem("anonchat_alias") ||
       "";
     const query = savedAlias ? `?alias=${encodeURIComponent(savedAlias)}` : "";
@@ -283,6 +336,35 @@
       mentionPopup.style.display = "block";
     });
 
+    // Emoji picker setup
+    EMOJIS.forEach((emoji) => {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "emoji-option";
+      btn.textContent = emoji;
+      btn.addEventListener("click", () => {
+        const start = input.selectionStart ?? input.value.length;
+        const end = input.selectionEnd ?? input.value.length;
+        input.value = input.value.slice(0, start) + emoji + input.value.slice(end);
+        input.focus();
+        const newPos = start + emoji.length;
+        input.setSelectionRange(newPos, newPos);
+      });
+      emojiPopup.appendChild(btn);
+    });
+
+    emojiBtn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      mentionPopup.style.display = "none";
+      emojiPopup.style.display = emojiPopup.style.display === "grid" ? "none" : "grid";
+    });
+
+    document.addEventListener("click", (e) => {
+      if (!emojiPopup.contains(e.target) && e.target !== emojiBtn) {
+        emojiPopup.style.display = "none";
+      }
+    });
+
     ws.onmessage = (event) => {
       const data = JSON.parse(event.data);
 
@@ -293,7 +375,7 @@
 
       if (data.type === "welcome") {
         myAlias = data.alias;
-        sessionStorage.setItem(aliasKey, myAlias);
+        localStorage.setItem(aliasKey, myAlias);
         sessionStorage.removeItem("anonchat_alias");
         myAliasEl.textContent = `You: ${myAlias}`;
         if (data.history && data.history.length > 0) {
@@ -329,6 +411,7 @@
     form.addEventListener("submit", (e) => {
       e.preventDefault();
       mentionPopup.style.display = "none";
+      emojiPopup.style.display = "none";
       const text = input.value.trim();
       if (text && ws.readyState === WebSocket.OPEN) {
         ws.send(text);
