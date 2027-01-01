@@ -399,10 +399,10 @@
     const EMOJIS = ["👍", "❤️", "😂", "🔥", "😮", "🙏", "😀", "🥳", "😎", "👀", "💯", "✨"];
     const REACT_CHOICES = ["👍", "❤️", "😂", "🔥", "😮", "🙏"];
 
-    const roomId = location.pathname.split("/").filter(Boolean)[1] || "global";
+    const pathParts = location.pathname.split("/").filter(Boolean);
+    const roomIdx = pathParts.indexOf("room");
+    const roomId = (roomIdx >= 0 ? pathParts[roomIdx + 1] : pathParts[1]) || "global";
     const aliasKey = `anonchat_alias_${roomId}`;
-    const savedAlias = localStorage.getItem(aliasKey) || sessionStorage.getItem("anonchat_alias") || "";
-    const qs = savedAlias ? `?alias=${encodeURIComponent(savedAlias)}` : "";
 
     const msgsEl = document.getElementById("messages");
     const meBtn = document.getElementById("me-btn");
@@ -427,13 +427,14 @@
     let replyTo = null;
     let typingTimer = null;
     let protocolMode = "unknown";
+    let reconnectTimer = null;
+    let reconnectAttempts = 0;
+    let ws = null;
+    const renderedIds = new Set();
     const msgNodes = new Map();
 
-    const proto = location.protocol === "https:" ? "wss:" : "ws:";
-    const ws = new WebSocket(`${proto}//${location.host}/ws/${encodeURIComponent(roomId)}${qs}`);
-
     const send = (obj) => {
-      if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(obj));
+      if (ws && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(obj));
     };
 
     const nearBottom = () => msgsEl.scrollHeight - msgsEl.scrollTop - msgsEl.clientHeight < 100;
@@ -450,4 +451,372 @@
     function setReply(alias, text) {
       replyTo = { a: alias, m: text.slice(0, 70) };
       replyTxt.textContent = `Reply to ${replyTo.a}: ${replyTo.m}`;
-      replyBar
+      replyBar.style.display = "flex";
+      input.focus();
+    }
+
+    document.getElementById("reply-cancel").onclick = () => {
+      replyTo = null;
+      replyBar.style.display = "none";
+    };
+
+    function appendMentions(el, text) {
+      text.split(/(@[a-zA-Z0-9_-]+)/g).forEach((part) => {
+        if (part.startsWith("@") && part.length > 1) {
+          const s = document.createElement("span");
+          s.className = "mention";
+          s.textContent = part;
+          el.appendChild(s);
+        } else {
+          el.appendChild(document.createTextNode(part));
+        }
+      });
+    }
+
+    function renderReactions(container, rx) {
+      container.replaceChildren();
+      if (!rx) return;
+      Object.entries(rx).forEach(([emoji, voters]) => {
+        if (!voters || !voters.length) return;
+        const b = document.createElement("button");
+        b.type = "button";
+        b.className = "rx-pill";
+        b.textContent = `${emoji} ${voters.length}`;
+        b.title = voters.join(", ");
+        const msgId = container.dataset.id;
+        b.onclick = () => send({ t: "rx", id: msgId, x: emoji });
+        container.appendChild(b);
+      });
+    }
+
+    function renderMsg(d) {
+      if (d.id && renderedIds.has(d.id)) {
+        const existingBar = msgNodes.get(d.id);
+        if (existingBar && d.rx) renderReactions(existingBar, d.rx);
+        return;
+      }
+
+      const stick = nearBottom();
+      const author = d.a ?? d.alias ?? "anon";
+      rememberAlias(author);
+      const content = d.m ?? d.text ?? "";
+      const out = author === myAlias;
+      const hi = !out && myAlias && content.includes(`@${myAlias}`);
+      const isStk = d.t === "stk";
+
+      const el = document.createElement("div");
+      el.className = `msg ${out ? "out" : "in"} ${hi ? "hi" : ""} ${isStk ? "stk-only" : ""}`;
+
+      if (!out) {
+        const sender = document.createElement("div");
+        sender.className = "sender";
+        sender.textContent = author;
+        sender.onclick = () => {
+          const sp = input.value && !input.value.endsWith(" ") ? " " : "";
+          input.value += `${sp}@${author} `;
+          input.focus();
+        };
+        el.appendChild(sender);
+      }
+
+      if (d.rep) {
+        const rb = document.createElement("div");
+        rb.className = "reply-box";
+        const b = document.createElement("b");
+        b.textContent = d.rep.a || "anon";
+        rb.appendChild(b);
+        rb.appendChild(document.createTextNode(d.rep.m || ""));
+        el.appendChild(rb);
+      }
+
+      if (isStk && STICKERS[d.s]) {
+        const img = document.createElement("img");
+        img.className = "sticker-img";
+        img.src = STICKERS[d.s];
+        img.alt = d.s;
+        el.appendChild(img);
+      } else {
+        const body = document.createElement("div");
+        appendMentions(body, content);
+        el.appendChild(body);
+      }
+
+      const rxBar = document.createElement("div");
+      rxBar.className = "rx-bar";
+      if (d.id) rxBar.dataset.id = d.id;
+      renderReactions(rxBar, d.rx);
+      el.appendChild(rxBar);
+
+      const meta = document.createElement("div");
+      meta.className = "meta-row";
+
+      const actReply = document.createElement("button");
+      actReply.type = "button";
+      actReply.className = "msg-act";
+      actReply.textContent = "Reply";
+      actReply.onclick = () => setReply(author, isStk ? `[sticker:${d.s}]` : content);
+
+      const actCopy = document.createElement("button");
+      actCopy.type = "button";
+      actCopy.className = "msg-act";
+      actCopy.textContent = "Copy";
+      actCopy.onclick = () => navigator.clipboard?.writeText(content || d.s || "");
+
+      const tm = document.createElement("span");
+      tm.textContent = fmtTime(d.ts);
+
+      if (d.id) {
+        const actReact = document.createElement("button");
+        actReact.type = "button";
+        actReact.className = "msg-act";
+        actReact.textContent = "+♡";
+        actReact.onclick = () => send({ t: "rx", id: d.id, x: REACT_CHOICES[0] });
+        meta.append(actReply, actReact, actCopy, tm);
+      } else {
+        meta.append(actReply, actCopy, tm);
+      }
+
+      el.appendChild(meta);
+      msgsEl.appendChild(el);
+      if (d.id) {
+        renderedIds.add(d.id);
+        msgNodes.set(d.id, rxBar);
+      }
+      if (stick) msgsEl.scrollTop = msgsEl.scrollHeight;
+    }
+
+    function appendSystem(text) {
+      const stick = nearBottom();
+      const el = document.createElement("div");
+      el.className = "sys";
+      el.textContent = text;
+      msgsEl.appendChild(el);
+      if (stick) msgsEl.scrollTop = msgsEl.scrollHeight;
+    }
+
+    Object.entries(STICKERS).forEach(([code, src]) => {
+      const b = document.createElement("button");
+      b.type = "button";
+      b.className = "stk-opt";
+      const img = document.createElement("img");
+      img.src = src;
+      img.alt = code;
+      b.appendChild(img);
+      b.onclick = () => {
+        send({ t: "stk", s: code, ...(replyTo ? { rep: replyTo } : {}) });
+        replyTo = null;
+        replyBar.style.display = "none";
+        stickerPop.style.display = "none";
+      };
+      stickerPop.appendChild(b);
+    });
+
+    EMOJIS.forEach((emo) => {
+      const b = document.createElement("button");
+      b.type = "button";
+      b.className = "emo-opt";
+      b.textContent = emo;
+      b.onclick = () => {
+        const s = input.selectionStart ?? input.value.length;
+        const e = input.selectionEnd ?? input.value.length;
+        input.value = input.value.slice(0, s) + emo + input.value.slice(e);
+        input.focus();
+        input.setSelectionRange(s + emo.length, s + emo.length);
+      };
+      emojiPop.appendChild(b);
+    });
+
+    const togglePop = (target, mode = "grid") => {
+      [mentionPop, emojiPop, stickerPop].forEach((p) => {
+        if (p !== target) p.style.display = "none";
+      });
+      target.style.display = target.style.display === mode ? "none" : mode;
+    };
+
+    document.getElementById("stk-btn").onclick = (e) => { e.stopPropagation(); togglePop(stickerPop, "grid"); };
+    document.getElementById("emo-btn").onclick = (e) => { e.stopPropagation(); togglePop(emojiPop, "grid"); };
+    document.addEventListener("click", (e) => {
+      if (!e.target.closest(".composer")) {
+        [mentionPop, emojiPop, stickerPop].forEach((p) => (p.style.display = "none"));
+      }
+    });
+
+    input.addEventListener("input", () => {
+      if (protocolMode === "v2") send({ t: "typing" });
+      const before = input.value.slice(0, input.selectionStart);
+      const match = before.match(/@([a-zA-Z0-9_-]*)$/);
+      if (!match) { mentionPop.style.display = "none"; return; }
+      const q = match[1].toLowerCase();
+      const onlineSet = new Set(users);
+      const candidates = Array.from(new Set([...users, ...recentUsers]));
+      const hits = candidates.filter(
+        (u) => u && u !== myAlias && u.toLowerCase().includes(q)
+      );
+      if (!hits.length) { mentionPop.style.display = "none"; return; }
+      mentionPop.replaceChildren();
+      hits.forEach((u) => {
+        const row = document.createElement("div");
+        row.className = "men-opt";
+        row.appendChild(document.createTextNode(`@${u}`));
+        if (!onlineSet.has(u)) {
+          const off = document.createElement("span");
+          off.className = "men-off";
+          off.textContent = "(offline)";
+          row.appendChild(off);
+        }
+        row.onclick = () => {
+          input.value = before.replace(/@[a-zA-Z0-9_-]*$/, `@${u} `) + input.value.slice(input.selectionStart);
+          mentionPop.style.display = "none";
+          input.focus();
+        };
+        mentionPop.appendChild(row);
+      });
+      mentionPop.style.display = "block";
+    });
+
+    meBtn.onclick = () => {
+      if (!myAlias) return;
+      const next = prompt("New username (A-Z, 0-9, _, -, max 20):", myAlias);
+      if (next && next.trim() && next.trim() !== myAlias) {
+        send({ t: "rename", a: next.trim() });
+      }
+    };
+
+    function renderDrawer() {
+      drawerList.replaceChildren();
+      users.forEach((u) => {
+        const row = document.createElement("div");
+        row.className = "drawer-item";
+        row.textContent = u === myAlias ? `${u} (you)` : u;
+        row.onclick = () => {
+          input.value += (input.value && !input.value.endsWith(" ") ? " " : "") + `@${u} `;
+          drawer.style.display = "none";
+          input.focus();
+        };
+        drawerList.appendChild(row);
+      });
+    }
+
+    document.getElementById("users-btn").onclick = () => { renderDrawer(); drawer.style.display = "flex"; };
+    document.getElementById("close-drawer").onclick = () => (drawer.style.display = "none");
+
+    document.getElementById("copy-btn").onclick = async () => {
+      await navigator.clipboard?.writeText(location.href);
+      const btn = document.getElementById("copy-btn");
+      btn.textContent = "Copied";
+      setTimeout(() => (btn.textContent = "Share"), 1400);
+    };
+
+    function connectWs() {
+      clearTimeout(reconnectTimer);
+      const savedAlias = localStorage.getItem(aliasKey) || sessionStorage.getItem("anonchat_alias") || "";
+      const qs = savedAlias ? `?alias=${encodeURIComponent(savedAlias)}` : "";
+      const proto = location.protocol === "https:" ? "wss:" : "ws:";
+      const socket = new WebSocket(`${proto}//${location.host}/ws/${encodeURIComponent(roomId)}${qs}`);
+      ws = socket;
+
+      meBtn.style.color = "#36e2b8";
+      meBtn.textContent = reconnectAttempts ? `Reconnecting…` : "Connecting…";
+
+      socket.onopen = () => {
+        reconnectAttempts = 0;
+      };
+
+      socket.onmessage = (ev) => {
+        let d;
+        try {
+          d = JSON.parse(ev.data);
+        } catch {
+          return;
+        }
+
+        if (Array.isArray(d.u)) {
+          users = d.u;
+          users.forEach(rememberAlias);
+          onlineTxt.textContent = `${users.length} online`;
+          if (drawer.style.display === "flex") renderDrawer();
+        } else if (Array.isArray(d.users)) {
+          users = d.users;
+          users.forEach(rememberAlias);
+          onlineTxt.textContent = `${users.length} online`;
+          if (drawer.style.display === "flex") renderDrawer();
+        }
+
+        if (Array.isArray(d.recent)) {
+          d.recent.forEach(rememberAlias);
+        }
+
+        if (d.t === "ok") {
+          protocolMode = "v2";
+          myAlias = d.a;
+          rememberAlias(myAlias);
+          localStorage.setItem(aliasKey, myAlias);
+          sessionStorage.removeItem("anonchat_alias");
+          meBtn.textContent = `${myAlias} ✎`;
+          (d.h || []).forEach(renderMsg);
+          msgsEl.scrollTop = msgsEl.scrollHeight;
+        } else if (d.type === "welcome") {
+          protocolMode = "v1";
+          myAlias = d.alias;
+          rememberAlias(myAlias);
+          localStorage.setItem(aliasKey, myAlias);
+          sessionStorage.removeItem("anonchat_alias");
+          meBtn.textContent = `${myAlias} ✎`;
+          (d.history || []).forEach(renderMsg);
+          msgsEl.scrollTop = msgsEl.scrollHeight;
+        } else if (d.t === "ren") {
+          myAlias = d.a;
+          rememberAlias(myAlias);
+          localStorage.setItem(aliasKey, myAlias);
+          meBtn.textContent = `${myAlias} ✎`;
+        } else if (d.t === "sys") {
+          appendSystem(d.m);
+        } else if (d.type === "system") {
+          appendSystem(d.text);
+        } else if (d.t === "typ") {
+          typingEl.textContent = `${d.a} is typing…`;
+          clearTimeout(typingTimer);
+          typingTimer = setTimeout(() => (typingEl.textContent = ""), 1400);
+        } else if (d.t === "rx") {
+          const bar = msgNodes.get(d.id);
+          if (bar) renderReactions(bar, d.rx);
+        } else if (d.t === "msg" || d.t === "stk" || d.type === "chat") {
+          typingEl.textContent = "";
+          renderMsg(d);
+        }
+      };
+
+      socket.onerror = () => {
+        meBtn.textContent = "WS Error";
+        meBtn.style.color = "#ff6b7a";
+      };
+
+      socket.onclose = () => {
+        meBtn.textContent = "Offline";
+        meBtn.style.color = "#ff6b7a";
+        const delay = Math.min(1000 * 2 ** reconnectAttempts, 10000);
+        reconnectAttempts += 1;
+        reconnectTimer = setTimeout(connectWs, delay);
+      };
+    }
+
+    connectWs();
+
+    form.onsubmit = (e) => {
+      e.preventDefault();
+      [mentionPop, emojiPop, stickerPop].forEach((p) => (p.style.display = "none"));
+      const text = input.value.trim();
+      if (!text || !ws || ws.readyState !== WebSocket.OPEN) return;
+
+      if (protocolMode === "v1") {
+        ws.send(text);
+      } else {
+        send({ t: "msg", m: text, ...(replyTo ? { rep: replyTo } : {}) });
+      }
+      input.value = "";
+      replyTo = null;
+      replyBar.style.display = "none";
+    };
+  </script>
+</body>
+</html>
